@@ -96,7 +96,8 @@ public sealed class SecretScanOptions
     /// <exception cref="ArgumentException">Not a <c>major.minor.patch</c> version.</exception>
     public SecretScanOptions SetGitLabSchemaVersion(string version)
     {
-        if (!System.Text.RegularExpressions.Regex.IsMatch(version ?? "", @"^[0-9]+\.[0-9]+\.[0-9]+$"))
+        if (!System.Text.RegularExpressions.Regex.IsMatch(version ?? "", @"^[0-9]+\.[0-9]+\.[0-9]+$",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
             throw new ArgumentException(
                 $"'{version}' is not a major.minor.patch version. GitLab's report schema constrains "
                 + "the version field to that shape and rejects the whole report otherwise.", nameof(version));
