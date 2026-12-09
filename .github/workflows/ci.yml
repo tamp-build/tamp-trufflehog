@@ -44,13 +44,26 @@ jobs:
         with:
           fetch-depth: 1
 
-      # TruffleHog 3.x is a single Go binary. Install via the official
-      # install script (Linux/macOS) or scoop on Windows.
+      # TruffleHog 3.x is a single Go binary, installed from its release tarball. On Linux/macOS the
+      # tarball is checked against the release's published checksums before it is unpacked.
       - name: Install TruffleHog (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          curl -sSfL https://raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh | sh -s -- -b /usr/local/bin v3.83.7
+          v=3.83.7
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) p=linux_amd64 ;; Linux-ARM64) p=linux_arm64 ;;
+            macOS-ARM64) p=darwin_arm64 ;; macOS-X64) p=darwin_amd64 ;;
+            *) echo "unsupported runner $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+          esac
+          f="trufflehog_${v}_${p}.tar.gz"
+          base="https://github.com/trufflesecurity/trufflehog/releases/download/v$v"
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -fsSLO "$base/$f"
+          curl --proto '=https' --tlsv1.2 -fsSL -o checksums.txt "$base/trufflehog_${v}_checksums.txt"
+          grep "  $f\$" checksums.txt | shasum -a 256 -c -
+          tar -xzf "$f" trufflehog
+          sudo mv trufflehog /usr/local/bin/trufflehog
           trufflehog --version
 
       - name: Install TruffleHog (Windows)
