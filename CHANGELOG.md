@@ -5,6 +5,18 @@ numbers refer to the central `<Version>` in `Directory.Build.props` (TAM-81).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-08 - GitLab schema-version match timeout
+
+### Security
+
+- **The GitLab schema-version check has a match timeout.** `SecretScanOptions.SetGitLabSchemaVersion` validated its argument with a regular expression and no timeout; it now matches with a 1-second timeout, so a pathological input ends in a `RegexMatchTimeoutException` instead of unbounded backtracking (Sonar S6444).
+
+- CI installs TruffleHog from its release tarball, verified against the release's published checksums, instead of piping `install.sh` from the `main` branch into `sh`; every download forces HTTPS (Sonar S8482, S6506). This hardens the repository's own workflow; the package is unaffected.
+
+### Changed
+
+- Built against Tamp 1.21.1 (was 1.21.0) and Microsoft.SourceLink.GitHub 11.0.101.
+
 ## [0.5.0] - 2026-11-20 - .NET 11 in, .NET 8 and .NET 9 out
 
 ### Changed
