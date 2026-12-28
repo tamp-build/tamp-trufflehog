@@ -1,6 +1,6 @@
 namespace Tamp.TruffleHog.V3;
 
-/// <summary>Escape hatch for source/flag combinations we haven't typed (e.g. s3, slack, jira).</summary>
+/// <summary>Escape hatch for source/flag combinations we haven't typed (e.g. s3, gcs, gitlab).</summary>
 public sealed class TruffleHogRawSettings : TruffleHogSettingsBase
 {
     public List<string> RawArguments { get; } = [];

@@ -5,6 +5,33 @@ numbers refer to the central `<Version>` in `Directory.Build.props` (TAM-81).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28 - reports that read a real scan, and no more flags TruffleHog does not have
+
+### Fixed
+
+- **`TruffleHogReport` can report a real scan as a success** ([#34](https://github.com/tamp-build/tamp-trufflehog/issues/34)). The documentation said TruffleHog's findings and log records share stdout. They do not: findings are on stdout, and every log record, including the completion record that `Read` needs, is on stderr. So a caller who passed stdout, as documented, got `Failure` ("never reported finishing") for every scan, clean or not.
+
+  *After upgrading:* pass the capture: `TruffleHogReport.Read(ProcessRunner.Capture(plan), options)`. For `ReadFile`, write both streams to the file (`> scan.jsonl 2>&1`). The README example, which did not compile, is rewritten and is now compiled by the tests. The 0.3.0 entry below has the same wrong statement.
+
+- **Findings that are missing from the output are no longer read as a clean scan** ([#34](https://github.com/tamp-build/tamp-trufflehog/issues/34)). TruffleHog's completion record counts the findings it printed. `Read` ignored the count, so stderr alone from a scan that found secrets was `Success` with 0 findings, and so was output with an unreadable finding line. When fewer findings can be read than TruffleHog reports, or it exits 183 and none can be read, the status is now `Failure`.
+
+  *Who is affected:* a caller who passed `StderrText`, or a file with stderr only. Their reports said "clean" whatever the scan found; run those scans again.
+
+- **`SetHead` on the git source works** ([#35](https://github.com/tamp-build/tamp-trufflehog/issues/35)). It emitted `--head`, which TruffleHog rejects (`unknown long flag '--head'`), so the scan never started. The head of a range is `--branch`, which takes a commit SHA too. `Head` / `SetHead` are now obsolete and emit `--branch`; setting them and `Branch` to different refs throws.
+
+  *After upgrading:* replace `SetHead(sha)` with `SetBranch(sha)`. The obsolete warning is an error in a build with warnings as errors.
+
+- **`SetCommitSince` on the GitHub source says that it cannot work** ([#35](https://github.com/tamp-build/tamp-trufflehog/issues/35)). It emitted `--commit-since`, which TruffleHog rejects too, and there is no equivalent: `trufflehog github` cannot filter commits by date. `CommitSince` / `SetCommitSince` are now obsolete, and building the plan throws with the alternatives.
+
+  *After upgrading:* remove the call. For a range of commits use `TruffleHog.Git` with `SetSinceCommit` and `SetBranch`.
+
+- The README no longer lists `--head`, `--commit-since`, `--output`, or `slack` and `jira` as sources. TruffleHog has none of them ([#35](https://github.com/tamp-build/tamp-trufflehog/issues/35)).
+
+### Added
+
+- **`TruffleHogReport.Read(CaptureResult, SecretScanOptions)`** reads both streams, and takes the exit code from the capture when `SecretScanOptions.ExitCode` is not set ([#34](https://github.com/tamp-build/tamp-trufflehog/issues/34)).
+- **`CommentsTimeframeDays` / `SetCommentsTimeframeDays(int)`** on the GitHub source (`--comments-timeframe`): how many days back to scan issue, pull-request and gist comments ([#35](https://github.com/tamp-build/tamp-trufflehog/issues/35)).
+
 ## [0.5.1] - 2026-12-08 - GitLab schema-version match timeout
 
 ### Security

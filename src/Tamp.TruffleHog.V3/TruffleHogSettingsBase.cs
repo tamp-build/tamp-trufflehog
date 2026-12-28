@@ -10,7 +10,7 @@ public abstract class TruffleHogSettingsBase
     public string? WorkingDirectory { get; set; }
     public Dictionary<string, string> EnvironmentVariables { get; } = new();
 
-    /// <summary>Emit results as JSON. Maps to <c>--json</c>.</summary>
+    /// <summary>Emit results and log records as JSON. <see cref="TruffleHogReport"/> needs it. Maps to <c>--json</c>.</summary>
     public bool Json { get; set; }
 
     /// <summary>Only show results that pass live API verification. Maps to <c>--only-verified</c>.</summary>
@@ -50,9 +50,9 @@ public abstract class TruffleHogSettingsBase
     public string? Results { get; set; }
 
     // NB: TruffleHog v3 has no --output flag. Results are written to stdout
-    // (JSON-per-line when --json is set). Adopters who want a file capture
-    // should redirect stdout at the target body level (Process / shell), or
-    // use ProcessRunner.Capture to read stdout in-process. Tracked in TAM-263;
+    // (JSON-per-line when --json is set) and log records to stderr. Adopters
+    // who want a file capture should redirect both at the target body level
+    // (Process / shell), or use ProcessRunner.Capture in-process. TAM-263;
     // dropped in 0.1.2.
 
     /// <summary>Max archive size in bytes before bailing. Maps to <c>--archive-max-size</c>.</summary>

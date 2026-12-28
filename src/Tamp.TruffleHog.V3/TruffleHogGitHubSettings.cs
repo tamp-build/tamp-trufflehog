@@ -35,8 +35,20 @@ public sealed class TruffleHogGitHubSettings : TruffleHogSettingsBase
     /// <summary>Scan gist comments. Maps to <c>--gist-comments</c>.</summary>
     public bool GistComments { get; set; }
 
-    /// <summary>Only scan commits since this date (RFC3339). Maps to <c>--commit-since</c>.</summary>
-    public string? CommitSince { get; set; }
+    private string? _commitSince;
+
+    /// <summary>
+    /// Not supported: <c>trufflehog github</c> cannot filter commits by date, and building the plan throws
+    /// when this is set. To scan a range of commits use <see cref="TruffleHogGitSettings.SinceCommit"/>.
+    /// </summary>
+    [Obsolete("trufflehog github cannot filter commits by date. Scan a commit range with TruffleHog.Git and SetSinceCommit; CommentsTimeframeDays limits the age of comments only.")]
+    public string? CommitSince { get => _commitSince; set => _commitSince = value; }
+
+    /// <summary>
+    /// How many days back to scan issue, PR and gist comments. It limits comments only: commits of any age
+    /// are scanned. Maps to <c>--comments-timeframe</c>.
+    /// </summary>
+    public int? CommentsTimeframeDays { get; set; }
 
     /// <summary>Custom Enterprise GitHub host. Maps to <c>--endpoint</c>.</summary>
     public string? Endpoint { get; set; }
@@ -50,13 +62,25 @@ public sealed class TruffleHogGitHubSettings : TruffleHogSettingsBase
     public TruffleHogGitHubSettings SetIssueComments(bool v = true) { IssueComments = v; return this; }
     public TruffleHogGitHubSettings SetPrComments(bool v = true) { PrComments = v; return this; }
     public TruffleHogGitHubSettings SetGistComments(bool v = true) { GistComments = v; return this; }
-    public TruffleHogGitHubSettings SetCommitSince(string isoDate) { CommitSince = isoDate; return this; }
+
+    /// <summary>Not supported; see <see cref="CommitSince"/>.</summary>
+    [Obsolete("trufflehog github cannot filter commits by date. Scan a commit range with TruffleHog.Git and SetSinceCommit; SetCommentsTimeframeDays limits the age of comments only.")]
+    public TruffleHogGitHubSettings SetCommitSince(string isoDate) { _commitSince = isoDate; return this; }
+
+    /// <summary>Set <see cref="CommentsTimeframeDays"/>.</summary>
+    public TruffleHogGitHubSettings SetCommentsTimeframeDays(int days) { CommentsTimeframeDays = days; return this; }
+
     public TruffleHogGitHubSettings SetEndpoint(string endpoint) { Endpoint = endpoint; return this; }
 
     protected override IEnumerable<string> BuildSourceArguments()
     {
         if (Repos.Count == 0 && Orgs.Count == 0)
             throw new InvalidOperationException("trufflehog github: at least one --repo or --org is required.");
+        if (!string.IsNullOrEmpty(_commitSince))
+            throw new InvalidOperationException(
+                "trufflehog github: TruffleHog cannot filter commits by date, so SetCommitSince cannot work. Remove it. To "
+                + "scan a range of commits use TruffleHog.Git with SetSinceCommit and SetBranch; to limit the age of "
+                + "scanned comments use SetCommentsTimeframeDays.");
         yield return "github";
         foreach (var r in Repos) { yield return "--repo"; yield return r; }
         foreach (var o in Orgs) { yield return "--org"; yield return o; }
@@ -68,7 +92,7 @@ public sealed class TruffleHogGitHubSettings : TruffleHogSettingsBase
         if (IssueComments) yield return "--issue-comments";
         if (PrComments) yield return "--pr-comments";
         if (GistComments) yield return "--gist-comments";
-        if (!string.IsNullOrEmpty(CommitSince)) { yield return "--commit-since"; yield return CommitSince!; }
+        if (CommentsTimeframeDays is { } days) { yield return "--comments-timeframe"; yield return days.ToString(System.Globalization.CultureInfo.InvariantCulture); }
     }
 
     protected override IReadOnlyList<Secret> CollectSecrets() =>

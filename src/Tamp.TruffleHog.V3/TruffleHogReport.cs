@@ -22,7 +22,8 @@ namespace Tamp.TruffleHog.V3;
 /// <para>
 /// <b>Status is earned, not assumed.</b> <see cref="SecretScanStatus.Success"/> requires the scan's own
 /// completion record, a non-failing exit code (0, or 183 for "secrets found" under <c>--fail</c>), no
-/// error record, and — by default — more than zero bytes examined. A clean run then produces an
+/// error record, every finding the completion record counts, and — by default — more than zero bytes
+/// examined. A clean run then produces an
 /// explicit empty report: a positive receipt saying this scanner ran and found nothing.
 /// </para>
 /// <para>
@@ -75,109 +76,174 @@ public static class TruffleHogReport
     // ─── reading ──────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Parse TruffleHog's <c>--json</c> output. Accepts the raw stream, log records and all: finding
-    /// records and TruffleHog's own log lines share stdout, and the log lines carry the completion
+    /// Read a TruffleHog run captured with <see cref="ProcessRunner.Capture"/>. This is the overload to
+    /// use: it takes both streams and the exit code from the capture, so none of them can be left out.
+    /// </summary>
+    /// <remarks>
+    /// The captured lines hold the secrets TruffleHog found, in clear text. Pass the capture here; do not
+    /// print it.
+    /// </remarks>
+    /// <param name="capture">The run of a plan with <c>--json</c> (<c>SetJson()</c>).</param>
+    /// <param name="options">
+    /// Commit, source root and timing. <see cref="SecretScanOptions.ExitCode"/> is used when it is set;
+    /// otherwise the exit code is the capture's. The options are not changed.
+    /// </param>
+    public static SecretScanResult Read(CaptureResult capture, SecretScanOptions options)
+    {
+        if (capture is null) throw new ArgumentNullException(nameof(capture));
+        if (options is null) throw new ArgumentNullException(nameof(options));
+        return ReadLines(capture.Lines.Select(l => l.Text), options, options.ExitCode ?? capture.ExitCode);
+    }
+
+    /// <summary>
+    /// Parse TruffleHog's <c>--json</c> output, <b>stdout and stderr together</b>. TruffleHog writes
+    /// findings to stdout and every log record to stderr, and the log records carry the completion
     /// telemetry that decides <see cref="SecretScanResult.Status"/>, so both are needed.
     /// </summary>
-    /// <param name="output">TruffleHog's JSON-lines output. Blank lines and unparseable lines are skipped.</param>
+    /// <remarks>
+    /// Stdout alone has no completion record and is always a <see cref="SecretScanStatus.Failure"/>.
+    /// Stderr alone is one when the scan found something: its completion record counts findings that are
+    /// not there. For a run started with <see cref="ProcessRunner.Capture"/>
+    /// use <see cref="Read(CaptureResult, SecretScanOptions)"/>.
+    /// </remarks>
+    /// <param name="output">Both streams, one record per line, in any order. Blank lines and unparseable lines are skipped.</param>
     /// <param name="options">Commit, source root, exit code and timing. Never null.</param>
     public static SecretScanResult Read(string output, SecretScanOptions options)
     {
         if (output is null) throw new ArgumentNullException(nameof(output));
         if (options is null) throw new ArgumentNullException(nameof(options));
+        return ReadLines(output.Split('\n'), options, options.ExitCode);
+    }
 
+    /// <summary>
+    /// <see cref="Read(string, SecretScanOptions)"/> over a file TruffleHog's output was captured to. The
+    /// file must hold both streams: <c>trufflehog … --json &gt; scan.jsonl 2&gt;&amp;1</c>. With
+    /// <c>&gt; scan.jsonl</c> alone the log records are missing and the result is a failure.
+    /// </summary>
+    public static SecretScanResult ReadFile(AbsolutePath output, SecretScanOptions options)
+    {
+        if (output is null) throw new ArgumentNullException(nameof(output));
+        return Read(File.ReadAllText(output.Value), options);
+    }
+
+    private static SecretScanResult ReadLines(IEnumerable<string> lines, SecretScanOptions options, int? exitCode)
+    {
         var root = options.SourceRoot is { Length: > 0 } r ? NormalizeDirectory(r) : null;
         var findings = new List<SecretFinding>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var messages = new List<string>();
         var duplicates = 0;
-        var completed = false;
-        var errored = false;
-        long? chunks = null;
-        long? bytes = null;
-        string? version = null;
+        var log = new ScanLog();
 
-        foreach (var line in output.Split('\n'))
+        foreach (var line in lines)
         {
-            var text = line.Trim();
-            if (text.Length == 0 || text[0] != '{') continue;
+            if (ParseRecord(line) is not { } record) continue;
 
-            JsonObject? record;
-            try { record = JsonNode.Parse(text) as JsonObject; }
-            catch (JsonException) { continue; }        // a partial line from a killed process
-            if (record is null) continue;
-
-            if (record["DetectorName"] is not null)
+            if (record["DetectorName"] is null)
             {
-                var finding = ReadFinding(record, root);
-                if (finding is null) continue;
-                if (seen.Add(finding.Fingerprint)) findings.Add(finding);
-                else duplicates++;
+                log.Add(record);
                 continue;
             }
 
-            // A log record. Two of them matter.
-            var message = (string?)record["msg"];
-            if (string.Equals(message, FinishedMessage, StringComparison.Ordinal))
-            {
-                completed = true;
-                chunks = (long?)record["chunks"];
-                bytes = (long?)record["bytes"];
-                version = (string?)record["trufflehog_version"];
-            }
-            else if (((string?)record["level"])?.StartsWith("error", StringComparison.OrdinalIgnoreCase) == true)
-            {
-                errored = true;
-                messages.Add($"TruffleHog reported an error during the scan: {message ?? "(no message)"}.");
-            }
+            if (ReadFinding(record, root) is not { } finding) continue;
+            if (seen.Add(finding.Fingerprint)) findings.Add(finding);
+            else duplicates++;
         }
 
-        // Status. Every leg here is a way a scan can look clean without having been one.
-        var status = SecretScanStatus.Success;
-
-        if (!completed)
-        {
-            status = SecretScanStatus.Failure;
-            messages.Add(
-                "TruffleHog never reported finishing, so the output is truncated or the process died mid-scan. "
-                + "An empty finding list from this run says nothing about the code.");
-        }
-
-        if (errored) status = SecretScanStatus.Failure;
-
-        if (options.ExitCode is { } exitCode && exitCode != 0 && exitCode != SecretScanOptions.SecretsFoundExitCode)
-        {
-            status = SecretScanStatus.Failure;
-            messages.Add($"TruffleHog exited {exitCode}; 0 (clean) and {SecretScanOptions.SecretsFoundExitCode} (secrets found, under --fail) are the completing codes.");
-        }
-
-        if (options.RequireScannedBytes && bytes is 0)
-        {
-            status = SecretScanStatus.Failure;
-            messages.Add(
-                "TruffleHog examined 0 bytes, so it scanned nothing — a missing or unreadable target, "
-                + "or everything excluded. It exits 0 in that case, which is why this is checked separately.");
-        }
+        // Every reason is a way a scan can look clean without having been one, so one is enough to fail.
+        var reasons = FailureReasons(log, findings.Count + duplicates, options, exitCode);
 
         return new SecretScanResult
         {
             Findings = findings,
-            Status = status,
-            Messages = messages,
-            ScannerVersion = version,
-            Chunks = chunks,
-            Bytes = bytes,
-            Completed = completed,
+            Status = reasons.Count == 0 ? SecretScanStatus.Success : SecretScanStatus.Failure,
+            Messages = reasons,
+            ScannerVersion = log.Version,
+            Chunks = log.Chunks,
+            Bytes = log.Bytes,
+            Completed = log.Completed,
             VerificationRan = options.VerificationEnabled,
             Duplicates = duplicates,
         };
     }
 
-    /// <summary><see cref="Read(string, SecretScanOptions)"/> over a file TruffleHog's output was captured to.</summary>
-    public static SecretScanResult ReadFile(AbsolutePath output, SecretScanOptions options)
+    private static JsonObject? ParseRecord(string line)
     {
-        if (output is null) throw new ArgumentNullException(nameof(output));
-        return Read(File.ReadAllText(output.Value), options);
+        var text = line.Trim();
+        if (text.Length == 0 || text[0] != '{') return null;
+        try { return JsonNode.Parse(text) as JsonObject; }
+        catch (JsonException) { return null; }         // a partial line from a killed process
+    }
+
+    /// <summary>What TruffleHog's own log records say about the run.</summary>
+    private sealed class ScanLog
+    {
+        public bool Any { get; private set; }
+        public bool Completed { get; private set; }
+        public long? Chunks { get; private set; }
+        public long? Bytes { get; private set; }
+        public string? Version { get; private set; }
+
+        /// <summary>
+        /// How many findings TruffleHog says it printed. It counts each one as it prints it, after
+        /// <c>--results</c> and its own deduplication (<c>notifierWorker</c> in its engine).
+        /// </summary>
+        public long Reported { get; private set; }
+
+        public List<string> Errors { get; } = [];
+
+        public void Add(JsonObject record)
+        {
+            Any = true;
+            var message = (string?)record["msg"];
+            if (string.Equals(message, FinishedMessage, StringComparison.Ordinal))
+            {
+                Completed = true;
+                Chunks = (long?)record["chunks"];
+                Bytes = (long?)record["bytes"];
+                Version = (string?)record["trufflehog_version"];
+                Reported = ((long?)record["verified_secrets"] ?? 0) + ((long?)record["unverified_secrets"] ?? 0);
+            }
+            else if (((string?)record["level"])?.StartsWith("error", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                Errors.Add($"TruffleHog reported an error during the scan: {message ?? "(no message)"}.");
+            }
+        }
+    }
+
+    private static List<string> FailureReasons(ScanLog log, int findingsRead, SecretScanOptions options, int? exitCode)
+    {
+        var reasons = new List<string>(log.Errors);
+
+        if (!log.Completed)
+        {
+            reasons.Add(log.Any
+                ? "TruffleHog never reported finishing, so the output is truncated or the process died mid-scan. "
+                  + "An empty finding list from this run says nothing about the code."
+                : "TruffleHog never reported finishing: there is no TruffleHog log record in this output at all. "
+                  + "TruffleHog writes findings to stdout and log records to stderr, and both are needed, from a run "
+                  + "with --json. Pass the CaptureResult of ProcessRunner.Capture, or redirect with 2>&1.");
+        }
+
+        if (exitCode is { } code && code != 0 && code != SecretScanOptions.SecretsFoundExitCode)
+            reasons.Add($"TruffleHog exited {code}; 0 (clean) and {SecretScanOptions.SecretsFoundExitCode} (secrets found, under --fail) are the completing codes.");
+
+        // Exit 183 means at least one finding was printed, whatever the completion record says.
+        var expected = exitCode == SecretScanOptions.SecretsFoundExitCode ? Math.Max(log.Reported, 1) : log.Reported;
+        if (log.Completed && findingsRead < expected)
+        {
+            reasons.Add(
+                $"TruffleHog reported at least {expected} finding(s), but this output holds {findingsRead}. Findings are "
+                + "on stdout and log records on stderr, and both are needed; this scan is not clean.");
+        }
+
+        if (options.RequireScannedBytes && log.Bytes is 0)
+        {
+            reasons.Add(
+                "TruffleHog examined 0 bytes, so it scanned nothing — a missing or unreadable target, "
+                + "or everything excluded. It exits 0 in that case, which is why this is checked separately.");
+        }
+
+        return reasons;
     }
 
     /// <summary>
