@@ -34,7 +34,7 @@ public static class TruffleHog
         return Build(tool, configure);
     }
 
-    /// <summary>Escape hatch for sources we haven't typed (s3, gcs, slack, jira, …).</summary>
+    /// <summary>Escape hatch for sources we haven't typed (s3, gcs, gitlab, jenkins, …).</summary>
     public static CommandPlan Raw(Tool tool, params string[] arguments)
     {
         if (tool is null) throw new ArgumentNullException(nameof(tool));

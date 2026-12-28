@@ -148,7 +148,6 @@ public sealed class TruffleHogTests
         var plan = TruffleHog.Git(FakeTool(), s => s
             .SetUri("https://github.com/x/y")
             .SetBranch("main")
-            .SetHead("abc123")
             .SetSinceCommit("def456")
             .SetMaxDepth(50)
             .SetIncludePathsFile("include.txt")
@@ -158,7 +157,6 @@ public sealed class TruffleHogTests
             .SetBare());
         var args = plan.Arguments;
         Assert.Contains("--branch", args); Assert.Contains("main", args);
-        Assert.Contains("--head", args); Assert.Contains("abc123", args);
         Assert.Contains("--since-commit", args); Assert.Contains("def456", args);
         Assert.Contains("--max-depth", args); Assert.Contains("50", args);
         Assert.Contains("--include-paths", args); Assert.Contains("include.txt", args);
@@ -168,7 +166,61 @@ public sealed class TruffleHogTests
         Assert.Equal("https://github.com/x/y", args[^1]);
     }
 
+    [Fact]
+    public void Git_Range_Is_SinceCommit_And_Branch()
+    {
+        var plan = TruffleHog.Git(FakeTool(), s => s.SetUri("file:///repo").SetSinceCommit("base1").SetBranch("head1"));
+        Assert.Equal(["git", "--branch", "head1", "--since-commit", "base1", "file:///repo"], plan.Arguments);
+    }
+
+#pragma warning disable CS0618 // the obsolete members are what these tests are about (#35)
+    [Fact]
+    public void Git_Obsolete_Head_Is_Emitted_As_Branch()
+    {
+        // `trufflehog git --head x` -> "error: unknown long flag '--head'" on 3.83.7, 3.95.3 and 3.101.0.
+        string[] expected = ["git", "--branch", "head1", "--since-commit", "base1", "file:///repo"];
+
+        Assert.Equal(expected, TruffleHog.Git(FakeTool(), s => s.SetUri("file:///repo").SetSinceCommit("base1").SetHead("head1")).Arguments);
+        Assert.Equal(expected, TruffleHog.Git(FakeTool(), new TruffleHogGitSettings { Uri = "file:///repo", SinceCommit = "base1", Head = "head1" }).Arguments);
+        // Naming the same ref twice is no conflict.
+        Assert.Equal(expected, TruffleHog.Git(FakeTool(), s => s.SetUri("file:///repo").SetSinceCommit("base1").SetHead("head1").SetBranch("head1")).Arguments);
+    }
+
+    [Fact]
+    public void Git_Obsolete_Head_That_Contradicts_Branch_Is_Refused()
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            TruffleHog.Git(FakeTool(), s => s.SetUri(".").SetBranch("main").SetHead("abc123")));
+        Assert.Contains("SetBranch", ex.Message);
+    }
+
+    [Fact]
+    public void GitHub_Obsolete_CommitSince_Is_Refused_With_The_Alternatives()
+    {
+        // `trufflehog github --commit-since x` -> "error: unknown long flag '--commit-since'".
+        var fluent = Assert.Throws<InvalidOperationException>(() =>
+            TruffleHog.GitHub(FakeTool(), s => s.AddOrg("acme").SetCommitSince("2026-01-01T00:00:00Z")));
+        Assert.Contains("SetSinceCommit", fluent.Message);
+        Assert.Contains("SetCommentsTimeframeDays", fluent.Message);
+
+        var init = new TruffleHogGitHubSettings { CommitSince = "2026-01-01T00:00:00Z" };
+        init.AddOrg("acme");
+        Assert.Throws<InvalidOperationException>(() => TruffleHog.GitHub(FakeTool(), init));
+
+        // Unset stays harmless, as before.
+        init.CommitSince = null;
+        Assert.Equal(["github", "--org", "acme"], TruffleHog.GitHub(FakeTool(), init).Arguments);
+    }
+#pragma warning restore CS0618
+
     // ---- github ----
+
+    [Fact]
+    public void GitHub_CommentsTimeframeDays_Emits_The_Number_Of_Days()
+    {
+        var plan = TruffleHog.GitHub(FakeTool(), s => s.AddOrg("acme").SetPrComments().SetCommentsTimeframeDays(30));
+        Assert.Equal(["github", "--org", "acme", "--pr-comments", "--comments-timeframe", "30"], plan.Arguments);
+    }
 
     [Fact]
     public void GitHub_Requires_Repo_Or_Org()
@@ -215,7 +267,6 @@ public sealed class TruffleHogTests
             .SetIssueComments()
             .SetPrComments()
             .SetGistComments()
-            .SetCommitSince("2026-01-01T00:00:00Z")
             .SetEndpoint("https://ghe.acme.com/api/v3"));
         var args = plan.Arguments;
         Assert.Contains("--include-forks", args);
@@ -224,8 +275,6 @@ public sealed class TruffleHogTests
         Assert.Contains("--issue-comments", args);
         Assert.Contains("--pr-comments", args);
         Assert.Contains("--gist-comments", args);
-        Assert.Contains("--commit-since", args);
-        Assert.Contains("2026-01-01T00:00:00Z", args);
         Assert.Contains("--endpoint", args);
         Assert.Contains("https://ghe.acme.com/api/v3", args);
     }

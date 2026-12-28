@@ -14,46 +14,97 @@ registered with the runner's redaction table.
 
 | Source | Notes |
 |---|---|
-| `Git` | Scan local or remote repo (`--branch`, `--head`, `--since-commit`, `--max-depth`, include/exclude paths). |
-| `GitHub` | Scan repos/orgs. PAT typed as `Secret`. `--include-forks`, `--include-members`, `--include-wikis`, `--issue-comments`, `--pr-comments`, `--gist-comments`, `--commit-since`, `--endpoint` (Enterprise). |
+| `Git` | Scan local or remote repo. A range of commits is `SetSinceCommit(base)` + `SetBranch(head)`; `--branch` takes a commit SHA as well as a branch. (`--branch`, `--since-commit`, `--max-depth`, include/exclude paths.) |
+| `GitHub` | Scan repos/orgs. PAT typed as `Secret`. `--include-forks`, `--include-members`, `--include-wikis`, `--issue-comments`, `--pr-comments`, `--gist-comments`, `--comments-timeframe` (days; comments only, there is no date filter for commits), `--endpoint` (Enterprise). |
 | `Filesystem` | Scan paths on disk. Include/exclude path files. |
 | `Docker` | Scan one or more images. |
-| `Raw` | Escape hatch for the long tail (`s3`, `gcs`, `slack`, `jira`, …). |
+| `Raw` | Escape hatch for the long tail (`s3`, `gcs`, `gitlab`, `jenkins`, …). |
 
 Common flags (all verbs): `--json`, `--only-verified`,
 `--no-verification`, `--filter-entropy`, `--filter-unverified`,
 `--include-detectors` (comma-list), `--exclude-detectors`,
 `--concurrency`, `--fail`, `--log-level`, `--no-update`,
-`--print-avg-detector-time`, `--results`, `--output`,
+`--print-avg-detector-time`, `--results`,
 `--archive-max-size`, `--archive-max-depth`, `--archive-timeout`,
-`--allow-verification-overlap`.
+`--allow-verification-overlap`, `--force-skip-binaries`,
+`--force-skip-archives`.
 
 ## Quick example — pre-merge CI gate
+
+Scan the commits of a pull request, and fail when the scan finds a secret *or did not run*:
 
 ```csharp
 using Tamp;
 using Tamp.TruffleHog.V3;
 
 [NuGetPackage("trufflehog", UseSystemPath = true)]
-readonly Tool TruffleHog = null!;
+readonly Tool TruffleHogTool = null!;
 
+[Parameter("First commit not to scan", EnvironmentVariable = "BASE_SHA")]
+readonly string BaseSha = "";
+
+[Parameter("Last commit to scan", EnvironmentVariable = "HEAD_SHA")]
+readonly string HeadSha = "";
+
+Target SecretScan => _ => _
+    .Description("[Security] TruffleHog over the commits of a pull request, with a publishable report")
+    .Executes(() =>
+    {
+        var settings = new TruffleHogGitSettings()
+            .SetUri($"file://{RootDirectory}")
+            .SetSinceCommit(BaseSha)
+            .SetBranch(HeadSha)              // a branch or a commit SHA: the head of the range
+            .SetJson()                       // the reader needs JSON
+            .SetNoUpdate();
+
+        var started = DateTimeOffset.UtcNow;
+        var run = ProcessRunner.Capture(TruffleHog.Git(TruffleHogTool, settings));   // holds raw secrets: do not print it
+
+        var options = new SecretScanOptions
+        {
+            SourceRoot = RootDirectory,
+            CommitSha = HeadSha,
+            StartedAt = started,
+            EndedAt = DateTimeOffset.UtcNow,
+        }.SetVerificationFrom(settings);
+
+        var result = TruffleHogReport.Read(run, options);   // both streams and the exit code
+        Console.WriteLine(result);   // "secret scan completed: 1 finding(s), 0 verified, 560 byte(s) examined"
+
+        TruffleHogReport.WriteGitLabSecretDetection(result, Artifacts / "gl-secret-detection-report.json", options);
+        TruffleHogReport.WriteSarif(result, Artifacts / "secrets.sarif");
+
+        if (result.Status == SecretScanStatus.Failure)
+            throw new InvalidOperationException("The secret scan did not run: " + string.Join("; ", result.Messages));
+        if (result.Findings.Count > 0)
+            throw new InvalidOperationException($"The secret scan found {result.Findings.Count} secret(s).");
+    });
+```
+
+Do not name the tool field `TruffleHog`: it would hide the `TruffleHog` class.
+
+**Fetch the history first.** The base commit must be in the clone (`fetch-depth: 0` in GitHub Actions,
+`GIT_DEPTH: 0` in GitLab CI). With a base commit that is not there, TruffleHog scans nothing and exits
+**0**, with `--fail` too. `TruffleHogReport` calls that a failure, which is why the example decides on the
+result and not on the exit code. A range without any commits (base and head the same) also examines 0
+bytes and is a failure; skip the scan in that case, or use `SetRequireScannedBytes(false)`.
+
+To scan a repository on GitHub, with its pull-request comments:
+
+```csharp
 [Secret("GitHub PAT", EnvironmentVariable = "GH_TOKEN")]
-readonly Secret? GitHubToken = null!;
+readonly Secret? GitHubToken = null;
 
-Target SecretScan => _ => _.Executes(() =>
-    TruffleHog.GitHubScan(TruffleHog, s => s
-        .AddRepo($"https://github.com/{Repo}")
+Target ScanGitHubRepo => _ => _.Executes(() =>
+    TruffleHog.GitHub(TruffleHogTool, s => s
+        .AddRepo("https://github.com/my-org/my-repo")
         .SetToken(GitHubToken)
-        .SetCommitSince(LastReleaseDate)
+        .SetPrComments()
+        .SetCommentsTimeframeDays(30)        // limits comments; commits of any age are scanned
         .SetOnlyVerified()
-        .SetJson()
         .SetFail()
         .SetNoUpdate()));
 ```
-
-(`GitHubScan` is the convention — the wrapper's static facade
-exposes `TruffleHog.GitHub(...)`; pick a target name that doesn't
-shadow it.)
 
 ## Reports: SARIF and GitLab `secret_detection`
 
@@ -70,40 +121,13 @@ It is not hypothetical. Measured on TruffleHog 3.95.3:
 | **scan of a path that does not exist** | **0** | `encountered errors during scan` | **0 / 0** |
 
 Same exit code, same (empty) findings. `TruffleHogReport` reads the scan's own telemetry rather than
-trusting the exit code, and calls the second case what it is.
+trusting the exit code, and calls the second case what it is. The example above writes both reports.
 
-```csharp
-Target SecretScan => _ => _
-    .Description("[Security] TruffleHog, with a publishable report either way")
-    .Executes(() =>
-    {
-        var started = DateTimeOffset.UtcNow;
-        var settings = new TruffleHogGitSettings()
-            .SetUri($"file://{RootDirectory}")
-            .SetJson()
-            .SetFail();                      // still what decides the build
-
-        var run = ProcessRunner.Run(TruffleHog.Git(TruffleHogTool, settings), exitHandling: ExitHandling.Capture);
-
-        var options = new SecretScanOptions
-        {
-            SourceRoot = RootDirectory,
-            CommitSha = Environment.GetEnvironmentVariable("CI_COMMIT_SHA"),
-            ExitCode = run.ExitCode,
-            StartedAt = started,
-            EndedAt = DateTimeOffset.UtcNow,
-        }.SetVerificationFrom(settings);
-
-        var result = TruffleHogReport.Read(run.StandardOutput, options);
-        Log.Information("{Result}", result);   // "secret scan completed: 1 finding(s), 0 verified, 560 byte(s) examined"
-
-        TruffleHogReport.WriteGitLabSecretDetection(result, Artifacts / "gl-secret-detection-report.json", options);
-        TruffleHogReport.WriteSarif(result, Artifacts / "secrets.sarif");
-
-        if (result.Status == SecretScanStatus.Failure)
-            throw new Exception("secret scan did not run: " + string.Join("; ", result.Messages));
-    });
-```
+**It needs both output streams.** TruffleHog writes findings to **stdout** and every log record,
+including the one that says the scan finished, to **stderr** (3.83.7, 3.95.3 and 3.101.0). Pass the
+`CaptureResult` of `ProcessRunner.Capture`, which holds both and the exit code. When TruffleHog writes to a
+file, merge them: `trufflehog … --json > scan.jsonl 2>&1`, then `TruffleHogReport.ReadFile`. Stdout
+alone is always a failure, and stderr alone is one when the scan found something. `--json` (`SetJson()`) is required.
 
 ```yaml
 # .gitlab-ci.yml -- secret_detection is the one to ingest. See the warning below before adding sarif.
@@ -140,9 +164,9 @@ instance exactly.
 
 | state | `scan.status` | `vulnerabilities` | how it is decided |
 |---|---|---|---|
-| clean | `success` | `[]` -- a positive receipt | completion record seen, bytes > 0, no error record, exit 0 |
+| clean | `success` | `[]` -- a positive receipt | completion record seen and it counts no findings, bytes > 0, no error record, exit 0 |
 | findings | `success` | populated | same, plus exit 0 or **183** (TruffleHog's "secrets found" code under `--fail` -- a completed scan, not a failure) |
-| failed | `failure` | `[]`, with reasons in `scan.messages` | no completion record, an error record, 0 bytes examined, or any other exit code |
+| failed | `failure` | `[]`, with reasons in `scan.messages` | no completion record, an error record, fewer findings read than the completion record counts, 0 bytes examined, or any other exit code |
 
 A clean run writes the file. That is the point: silence is not evidence.
 
@@ -185,7 +209,8 @@ own thresholds are untouched.
 ### Additive
 
 This reads output TruffleHog already produced. It does not change the command, does not decide whether
-the build fails -- keep using `--fail` / `SetFail()` -- and never turns verification on. Proving a report
+the build fails -- your target does, from the result (as above) or with `SetFail()` -- and never turns
+verification on. Proving a report
 format should not involve authenticating anyone's credentials anywhere.
 
 ## Releasing

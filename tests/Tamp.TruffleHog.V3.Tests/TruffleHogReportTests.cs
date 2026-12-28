@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -56,8 +57,8 @@ public sealed class TruffleHogReportTests
             .Replace("@LINE@", line.ToString(), StringComparison.Ordinal)
             .Replace("@SECRET@", Placeholder, StringComparison.Ordinal);
 
-    private static string Finished(long chunks = 4, long bytes = 560) =>
-        $$"""{"level":"info-0","ts":"2026-11-05T07:35:39-05:00","logger":"trufflehog","msg":"finished scanning","chunks":{{chunks}},"bytes":{{bytes}},"verified_secrets":0,"unverified_secrets":1,"scan_duration":"5.5ms","trufflehog_version":"3.95.3"}""";
+    private static string Finished(long chunks = 4, long bytes = 560, int verified = 0, int unverified = 0) =>
+        $$"""{"level":"info-0","ts":"2026-11-05T07:35:39-05:00","logger":"trufflehog","msg":"finished scanning","chunks":{{chunks}},"bytes":{{bytes}},"verified_secrets":{{verified}},"unverified_secrets":{{unverified}},"scan_duration":"5.5ms","trufflehog_version":"3.95.3"}""";
 
     private const string Running =
         """{"level":"info-0","ts":"2026-11-05T07:35:39-05:00","logger":"trufflehog","msg":"running source","source_manager_worker_id":"BkPBk","with_units":true}""";
@@ -220,6 +221,139 @@ public sealed class TruffleHogReportTests
         var result = TruffleHogReport.Read(Lines(Running, Finished()) + """{"SourceMetadata":{"Data":{"Gi""", Options());
 
         Assert.Equal(SecretScanStatus.Success, result.Status);
+    }
+
+    // ─── both streams are needed (#34) ────────────────────────────────────
+
+    /// <summary>A capture as TruffleHog produces it: findings on stdout, log records on stderr.</summary>
+    private static CaptureResult Capture(int exitCode, string[] stdout, string[] stderr) =>
+        new(exitCode,
+        [
+            .. stderr.Take(1).Select(l => new OutputLine(OutputType.Stderr, l)),
+            .. stdout.Select(l => new OutputLine(OutputType.Stdout, l)),
+            .. stderr.Skip(1).Select(l => new OutputLine(OutputType.Stderr, l)),
+        ]);
+
+    [Fact]
+    public void A_Capture_Of_A_Clean_Scan_Is_A_Success_With_No_Findings()
+    {
+        var result = TruffleHogReport.Read(Capture(0, [], [Running, Finished()]), new SecretScanOptions());
+
+        Assert.Equal(SecretScanStatus.Success, result.Status);
+        Assert.Empty(result.Findings);
+        Assert.Empty(result.Messages);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(183)]
+    public void A_Capture_Of_A_Dirty_Scan_Is_A_Success_With_Findings(int exitCode)
+    {
+        var result = TruffleHogReport.Read(
+            Capture(exitCode, [GitFinding()], [Running, Finished(unverified: 1)]), new SecretScanOptions());
+
+        Assert.Equal(SecretScanStatus.Success, result.Status);
+        Assert.Single(result.Findings);
+    }
+
+    [Fact]
+    public void A_Capture_Of_A_Rejected_Command_Line_Is_A_Failure_That_Names_The_Exit_Code()
+    {
+        var options = new SecretScanOptions();
+        var result = TruffleHogReport.Read(
+            Capture(1, [], ["trufflehog: error: unknown long flag '--head', try --help"]), options);
+
+        Assert.Equal(SecretScanStatus.Failure, result.Status);
+        Assert.Contains(result.Messages, m => m.Contains("exited 1", StringComparison.Ordinal));
+        Assert.Null(options.ExitCode);               // the caller's options are not changed
+    }
+
+    [Fact]
+    public void The_Captures_Exit_Code_Counts_Unless_The_Options_Name_One()
+    {
+        var capture = Capture(2, [], [Running, Finished()]);
+
+        Assert.Equal(SecretScanStatus.Failure, TruffleHogReport.Read(capture, new SecretScanOptions()).Status);
+        Assert.Equal(SecretScanStatus.Success, TruffleHogReport.Read(capture, new SecretScanOptions { ExitCode = 0 }).Status);
+    }
+
+    [Fact]
+    public void Stdout_Alone_Is_A_Failure_That_Says_The_Log_Records_Are_On_Stderr()
+    {
+        var dirty = Capture(0, [GitFinding()], [Running, Finished(unverified: 1)]);
+
+        foreach (var stdout in new[] { "", dirty.StdoutText })
+        {
+            var result = TruffleHogReport.Read(stdout, Options());
+
+            Assert.Equal(SecretScanStatus.Failure, result.Status);
+            Assert.False(result.Completed);
+            Assert.Contains(result.Messages, m => m.Contains("log records to stderr", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public void Stderr_Alone_Of_A_Dirty_Scan_Is_Not_A_Clean_Scan()
+    {
+        // The completion record is there and every other check passes, but the findings are on the stream
+        // that was not passed. Without the count this read as "success, 0 findings".
+        var dirty = Capture(0, [GitFinding()], [Running, Finished(unverified: 1)]);
+
+        var result = TruffleHogReport.Read(dirty.StderrText, Options());
+
+        Assert.Equal(SecretScanStatus.Failure, result.Status);
+        Assert.Contains(result.Messages, m => m.Contains("at least 1 finding(s)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_Finding_Line_That_Cannot_Be_Read_Is_Not_Dropped_Silently()
+    {
+        var broken = GitFinding(line: 9)[..60];
+
+        var result = TruffleHogReport.Read(Lines(GitFinding(), broken, Finished(verified: 1, unverified: 1)), Options());
+
+        Assert.Equal(SecretScanStatus.Failure, result.Status);
+        Assert.Single(result.Findings);
+    }
+
+    [Fact]
+    public void Exit_183_Without_A_Finding_Is_A_Failure()
+        => Assert.Equal(SecretScanStatus.Failure, TruffleHogReport.Read(Lines(Running, Finished()), Options(exitCode: 183)).Status);
+
+    [Fact]
+    public void Duplicates_Count_As_Findings_That_Were_Read()
+    {
+        // Measured on 3.83.7: the same file given twice prints two identical findings and counts 2.
+        var result = TruffleHogReport.Read(Lines(GitFinding(), GitFinding(), Finished(unverified: 2)), Options());
+
+        Assert.Equal(SecretScanStatus.Success, result.Status);
+        Assert.Equal(1, result.Duplicates);
+    }
+
+    [Fact]
+    public void ReadFile_Reads_Both_Streams_From_One_File()
+    {
+        var file = AbsolutePath.Create(Path.Combine(Path.GetTempPath(), $"tamp-th-{Guid.NewGuid():N}.jsonl"));
+        try
+        {
+            File.WriteAllText(file.Value, Lines(Running, GitFinding(), Finished(unverified: 1)));
+
+            var result = TruffleHogReport.ReadFile(file, Options());
+
+            Assert.Equal(SecretScanStatus.Success, result.Status);
+            Assert.Single(result.Findings);
+        }
+        finally
+        {
+            File.Delete(file.Value);
+        }
+    }
+
+    [Fact]
+    public void Read_Of_A_Capture_Rejects_Null()
+    {
+        Assert.Throws<ArgumentNullException>(() => TruffleHogReport.Read((CaptureResult)null!, Options()));
+        Assert.Throws<ArgumentNullException>(() => TruffleHogReport.Read(Capture(0, [], []), null!));
     }
 
     [Theory]
@@ -533,7 +667,7 @@ public sealed class TruffleHogReportTests
     [Fact]
     public void Null_Arguments_Are_Refused()
     {
-        Assert.Throws<ArgumentNullException>(() => TruffleHogReport.Read(null!, Options()));
+        Assert.Throws<ArgumentNullException>(() => TruffleHogReport.Read((string)null!, Options()));
         Assert.Throws<ArgumentNullException>(() => TruffleHogReport.Read("", null!));
         Assert.Throws<ArgumentNullException>(() => TruffleHogReport.ToSarif(null!));
     }
